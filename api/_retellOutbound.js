@@ -52,6 +52,16 @@ const ALERT_OUTCOMES = new Set([
 ]);
 const PROSPECT_TEXT_OUTCOMES = new Set(["booked_link", "booked_callback"]);
 
+// Inbound summary notifications (added Nov 26, 2026): the public-line
+// assistant ("WilGlobo Assistant v3.2", +1 825-425-2239) has no custom
+// outcome fields — its call_analyzed payloads carry Retell's standard
+// analysis (call_summary / user_sentiment / call_successful). For this
+// agent, EVERY analyzed call sends the owner a summary SMS + email,
+// and the record lands in staff.audit_log under action
+// "retell.inbound_call". The outbound routing below never sees these
+// payloads.
+const INBOUND_AGENT_IDS = new Set(["agent_5ed5a53bdee3adfa12cd9cbc6b"]);
+
 // ---------- Retell webhook signature (docs.retellai.com/features/secure-webhook)
 // Header: X-Retell-Signature: v=<unix ms>,d=<hex hmac-sha256>
 // digest = HMAC_SHA256(key = webhook API key, message = rawBody + timestamp)
@@ -95,6 +105,11 @@ function parseAnalyzedCall(payload) {
     preferredWindow: str(custom.preferred_window),
     interestSummary: str(custom.interest_summary),
     doNotCall: custom.do_not_call_flag === true || str(custom.call_outcome) === "do_not_call",
+    direction: str(call.direction),
+    callSummary: str(analysis.call_summary),
+    userSentiment: str(analysis.user_sentiment),
+    callSuccessful: analysis.call_successful === true,
+    inVoicemail: analysis.in_voicemail === true,
     businessName: str(vars.business_name),
     trade: str(vars.trade),
     city: str(vars.city),
@@ -370,6 +385,88 @@ async function sendAlertEmail({ subject, html }) {
   }
 }
 
+// ---------- inbound summary notifications ----------
+// The public-line assistant produces no custom outcomes, so there is
+// nothing to route on: the owner simply hears about every call.
+function inboundSmsBody(rec) {
+  const head = `WilGlobo inbound: call from ${rec.fromNumber || "unknown number"} (${rec.durationMs ? Math.round(rec.durationMs / 1000) + "s" : "0s"}).`;
+  let summary = rec.callSummary || "";
+  let body = `${head}\n${summary}\nRecording: ${rec.recordingUrl || "n/a"}`;
+  // Same discipline as the outbound owner alert: trim the elastic
+  // field first, then drop the recording line.
+  while (body.length > 300 && summary.length > 0) {
+    summary = summary.slice(0, Math.max(0, summary.length - 20));
+    body = `${head}\n${summary}\nRecording: ${rec.recordingUrl || "n/a"}`;
+  }
+  if (body.length > 300) body = `${head}\n${summary}`.slice(0, 300);
+  return body;
+}
+
+function inboundOwnerEmail(rec) {
+  const subject = `[Inbound] Call from ${rec.fromNumber || "unknown number"} — ${rec.callSuccessful ? "completed" : "ended early"}`;
+  const rows = [
+    ["Caller", rec.fromNumber || "—"],
+    ["Line", rec.toNumber || "—"],
+    ["Duration", rec.durationMs ? `${Math.round(rec.durationMs / 1000)}s` : "—"],
+    ["Call successful", rec.callSuccessful ? "yes" : "no"],
+    ["Caller sentiment", rec.userSentiment || "—"],
+    ["Voicemail", rec.inVoicemail ? "yes" : "no"],
+    ["Summary", rec.callSummary || "—"],
+    ["Recording", rec.recordingUrl || "—"],
+  ];
+  let html = '<div style="font-family:Arial,sans-serif;font-size:15px">';
+  html += "<p><b>Inbound call</b> — WilGlobo assistant line</p><ul>";
+  for (const [k, v] of rows) html += `<li><b>${esc(k)}:</b> ${esc(v)}</li>`;
+  html += "</ul>";
+  html += `<p><b>Transcript:</b><br>${esc(rec.transcript || "—").replace(/\n/g, "<br>")}</p>`;
+  html += "</div>";
+  return { subject, html };
+}
+
+async function handleInboundAnalyzedCall(rec, result) {
+  // Idempotency (Retell retries up to 3x): the audit row is the marker.
+  if (rec.callId) {
+    const au = await auditFind("retell.inbound_call", rec.callId);
+    if (au.ok && au.found) {
+      result.duplicate = true;
+      return result;
+    }
+  }
+  const extras = {};
+  // Owner SMS: internal notification to the owner himself — raw sender,
+  // same as the outbound alert path.
+  try {
+    const { sid } = await sendSms(OWNER_MOBILE, inboundSmsBody(rec));
+    extras.alertSmsSid = sid;
+    result.steps.owner_sms = { ok: true, sid };
+  } catch (e) {
+    result.steps.owner_sms = { ok: false, error: e.code || String(e) };
+  }
+  const mail = inboundOwnerEmail(rec);
+  const sent = await sendAlertEmail(mail);
+  extras.emailId = sent.sent ? sent.id : "";
+  result.steps.owner_email = sent.sent ? { ok: true, id: sent.id } : { ok: false, reason: sent.reason };
+  const audit = await auditInsert({
+    action: "retell.inbound_call",
+    entityId: rec.callId,
+    detail: {
+      From_Number: rec.fromNumber,
+      To_Number: rec.toNumber,
+      Duration_MS: rec.durationMs,
+      Call_Successful: rec.callSuccessful,
+      User_Sentiment: rec.userSentiment,
+      In_Voicemail: rec.inVoicemail,
+      Call_Summary: rec.callSummary,
+      Recording_URL: rec.recordingUrl,
+      Transcript: rec.transcript.slice(0, 50000),
+      Alert_SMS_SID: extras.alertSmsSid || "",
+      Email_ID: extras.emailId || "",
+    },
+  });
+  result.steps.log = { audit: audit.ok ? "written" : audit.reason };
+  return result;
+}
+
 // ---------- the pipeline ----------
 // opts: { selfTest: bool } — self-test runs the identical chain with a
 // fake payload; every send still goes only where the payload points
@@ -378,6 +475,13 @@ async function handleAnalyzedCall(payload, opts = {}) {
   const rec = parseAnalyzedCall(payload);
   rec.selfTest = !!opts.selfTest;
   const result = { call_id: rec.callId, outcome: rec.outcome, steps: {} };
+
+  // Inbound public-line calls: summary-notification branch. The
+  // outbound routing below keys on custom outcome fields this agent
+  // never produces, so it returns before any of it runs.
+  if (!opts.selfTest && INBOUND_AGENT_IDS.has(rec.agentId)) {
+    return handleInboundAnalyzedCall(rec, result);
+  }
 
   // Suppression first — before anything else (spec).
   if (rec.doNotCall) {
@@ -467,4 +571,8 @@ module.exports = {
   prospectSmsBody,
   BOOKING_LINK,
   ALERT_OUTCOMES,
+  INBOUND_AGENT_IDS,
+  handleInboundAnalyzedCall,
+  inboundSmsBody,
+  inboundOwnerEmail,
 };
